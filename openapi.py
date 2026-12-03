@@ -20,6 +20,8 @@ OPENAPI_VERSION_MINOR = 34
 OPENAPI_NAMESPACE = f"http://www.konicaminolta.com/service/OpenAPI-{OPENAPI_VERSION_MAJOR}-{OPENAPI_VERSION_MINOR}"
 OPENAPI_TIMEOUT_MAX = 60
 OPENAPI_TIMEOUT_MIN = 10
+OPENAPI_LIST_LENGTH = 100
+OPENAPI_BACKUP_STR = "<BackUp>true</BackUp><BackUpPassword>MYSKIMGS</BackUpPassword>"
 
 
 class OpenAPIError(RuntimeError):
@@ -42,12 +44,20 @@ class OpenAPIError(RuntimeError):
         return f"{message}\n{additional}" if additional else message
 
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OpenAPIListElement:
+    item: str
+    array: str
+    condition: str
+    payload: str = ""
+
+
 @dataclasses.dataclass(frozen=True, order=True, kw_only=True)
 class OpenAPISetting:
     name: str
     action: str
     request_item: str | None
-    element: str | typing.Iterable[str]
+    element: str | typing.Iterable[str] | OpenAPIListElement
     readonly: bool = False
     payload: str = ""
 
@@ -60,6 +70,27 @@ class OpenAPIArguments(typing.TypedDict):
     filter: typing.NotRequired[typing.Iterable[str]]
     insecure: typing.NotRequired[bool]
     timeout: typing.NotRequired[int]
+
+
+def _extend_or_set_text(
+    element: xml.etree.ElementTree.Element, container: xml.etree.ElementTree.Element
+) -> None:
+    if len(container) == 0:
+        element.text = container.text
+    else:
+        element.extend(container)
+
+
+def _find_exactly_one(
+    parent: xml.etree.ElementTree.Element, name: str
+) -> xml.etree.ElementTree.Element:
+    matching = parent.findall(name)
+    if len(matching) != 1:
+        raise OpenAPIError(
+            f"found {len(matching)} matching <{name}>",
+            parent,
+        )
+    return matching[0]
 
 
 def parse_args() -> OpenAPIArguments:
@@ -387,6 +418,29 @@ class OpenAPI:
     @property
     def other_settings(self) -> typing.Iterable[OpenAPISetting]:
         yield OpenAPISetting(
+            name="AbbrList",
+            action="Abbr",
+            request_item=None,
+            element=OpenAPIListElement(
+                item="Abbr",
+                array="AbbrList",
+                condition="AbbrListCondition",
+                payload="<SearchKey>None</SearchKey><WellUse>false</WellUse>",
+            ),
+        )
+        for program_key_type in ("ProgramKey", "SendTemporary"):
+            yield OpenAPISetting(
+                name=f"{program_key_type}List",
+                action="ProgramKey",
+                request_item=program_key_type,
+                element=OpenAPIListElement(
+                    item=program_key_type,
+                    array=f"{program_key_type}List",
+                    condition="ProgramKeyListCondition",
+                    payload="<SendGroup>Send</SendGroup>",
+                ),
+            )
+        yield OpenAPISetting(
             name="CustomApplicationSetting",
             action="CustomApplicationSetting",
             request_item=None,
@@ -432,29 +486,45 @@ class OpenAPI:
 
     def read_setting(self, setting: OpenAPISetting) -> xml.etree.ElementTree.Element:
         element = xml.etree.ElementTree.Element(setting.name)
-        response = self.request(
-            f"Get{setting.action}",
-            request_item=setting.request_item,
-            payload=setting.payload,
-            include_backup=True,
-        )
-        if isinstance(setting.element, str):
-            matching = response.findall(setting.element)
-            if len(matching) != 1:
-                raise OpenAPIError(
-                    f"found {len(matching)} matching <{setting.element}>",
-                    response,
+        if isinstance(setting.element, OpenAPIListElement):
+            offset = 1
+            while True:
+                condition = f"""\
+<{setting.element.condition}>
+    <ObtainCondition>
+        <Type>OffsetList</Type>
+        <OffsetRange>
+            <Start>{offset}</Start>
+            <Length>{OPENAPI_LIST_LENGTH}</Length>
+        </OffsetRange>
+    </ObtainCondition>
+    {OPENAPI_BACKUP_STR}
+    {setting.element.payload}
+</{setting.element.condition}>"""
+                response = self.request(
+                    f"Get{setting.action}",
+                    request_item=setting.request_item,
+                    payload=condition + setting.payload,
                 )
-            element.extend(matching[0])
+                list_element = _find_exactly_one(response, setting.element.array)
+                items = list_element.findall(setting.element.item)
+                element.extend(items)
+                if len(items) < OPENAPI_LIST_LENGTH:
+                    break
+                offset += len(items)
         else:
-            for name in setting.element:
-                matching = response.findall(name)
-                if len(matching) < 1:
-                    raise OpenAPIError(
-                        f"found no matching <{name}>",
-                        response,
-                    )
-                element.extend(matching)
+            response = self.request(
+                f"Get{setting.action}",
+                request_item=setting.request_item,
+                payload=OPENAPI_BACKUP_STR + setting.payload,
+            )
+            if isinstance(setting.element, str):
+                _extend_or_set_text(
+                    element, _find_exactly_one(response, setting.element)
+                )
+            else:
+                for name in setting.element:
+                    element.append(_find_exactly_one(response, name))
         return element
 
     def write_setting(
@@ -462,20 +532,38 @@ class OpenAPI:
     ) -> None:
         if setting.readonly:
             raise ValueError(f"setting '{setting.name}' is read-only")
-        if isinstance(setting.element, str):
-            clone = copy.deepcopy(element)
-            clone.tag = setting.element
-            payload = xml.etree.ElementTree.tostring(clone, encoding="unicode")
-        else:
-            payload = "".join(
-                xml.etree.ElementTree.tostring(child, encoding="unicode")
-                for child in element
+        if isinstance(setting.element, OpenAPIListElement):
+            self.request(
+                f"Delete{setting.action}",
+                request_item=setting.request_item,
+                payload="<AllItem>true</AllItem>" + setting.payload,
             )
-        self.request(
-            f"Set{setting.action}",
-            request_item=setting.request_item,
-            payload=payload + setting.payload,
-        )
+            for item in element.findall(setting.element.item):
+                payload = xml.etree.ElementTree.tostring(item, encoding="unicode")
+                self.request(
+                    f"Set{setting.action}",
+                    request_item=setting.request_item,
+                    payload=(
+                        payload
+                        + "<CreateCondition><Auto>false</Auto><OverWrite>true</OverWrite></CreateCondition>"
+                        + setting.payload
+                    ),
+                )
+        else:
+            if isinstance(setting.element, str):
+                renamed = xml.etree.ElementTree.Element(setting.element)
+                _extend_or_set_text(renamed, element)
+                payload = xml.etree.ElementTree.tostring(renamed, encoding="unicode")
+            else:
+                payload = "".join(
+                    xml.etree.ElementTree.tostring(child, encoding="unicode")
+                    for child in element
+                )
+            self.request(
+                f"Set{setting.action}",
+                request_item=setting.request_item,
+                payload=payload + setting.payload,
+            )
 
     def read_config(self) -> xml.etree.ElementTree.Element:
         return xml.etree.ElementTree.fromstring(
@@ -502,7 +590,6 @@ class OpenAPI:
         request_item: str | None = None,
         payload: str = "",
         include_version: bool = False,
-        include_backup: bool = False,
     ) -> xml.etree.ElementTree.Element:
         payloads: list[str] = []
         if request_item is not None:
@@ -517,10 +604,6 @@ class OpenAPI:
         if include_version:
             payloads.append(
                 f"<Version><Major>{OPENAPI_VERSION_MAJOR}</Major><Minor>{OPENAPI_VERSION_MINOR}</Minor></Version>"
-            )
-        if include_backup:
-            payloads.append(
-                f"<BackUp>true</BackUp><BackUpPassword>MYSKIMGS</BackUpPassword>"
             )
         request_body = f"""\
 <SOAP-ENV:Envelope
@@ -587,24 +670,19 @@ class OpenAPI:
             root = xml.etree.ElementTree.fromstring(response_body)
         except xml.etree.ElementTree.ParseError as error:
             raise OpenAPIError("server returned invalid XML", response_body) from error
-        fault = root.find(f"{{{SOAP_NAMESPACE}}}Body/{{{SOAP_NAMESPACE}}}Fault")
+        soap_body = _find_exactly_one(root, f"{{{SOAP_NAMESPACE}}}Body")
+        fault = soap_body.find(f"{{{SOAP_NAMESPACE}}}Fault")
         if fault is not None:
             raise OpenAPIError("SOAP request failed", fault)
-        response_node = root.find(
-            f"{{{SOAP_NAMESPACE}}}Body/{{{OPENAPI_NAMESPACE}}}AppRes{action}"
+        response_node = _find_exactly_one(
+            soap_body, f"{{{OPENAPI_NAMESPACE}}}AppRes{action}"
         )
-        if response_node is None:
-            raise OpenAPIError("SOAP response contains no matching body", root)
-        result_node = response_node.find("Result")
-        if result_node is None:
-            raise OpenAPIError("Result missing in response", response_node)
-        if result_node.findtext("ResultInfo") != "Ack":
+        result_node = _find_exactly_one(response_node, "Result")
+        if _find_exactly_one(result_node, "ResultInfo").text != "Ack":
             raise OpenAPIError("server did not ack", result_node)
         response_node.remove(result_node)
         if request_item is not None:
-            request_item_node = response_node.find("RequestItem")
-            if request_item_node is None:
-                raise OpenAPIError("RequestItem missing in response", response_node)
+            request_item_node = _find_exactly_one(response_node, "RequestItem")
             if request_item_node.text != request_item:
                 raise OpenAPIError(
                     "server returned different request item", request_item_node
