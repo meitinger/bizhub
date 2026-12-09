@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Manuel Meitinger
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 import openapi
 import sys
 
